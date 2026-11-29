@@ -1,0 +1,582 @@
+'use strict';
+
+// ubus mwan3.status provider for the native nftables mwan3 backend.
+//
+// The response keeps the mwan3 2.12.x shape (interfaces / connected / policies,
+// same field names and semantics); connected addresses and policy members are
+// read from the live nftables table instead of parsed from iptables/ipset.
+// A top level 'backend' object reports the state of the running backend, so a
+// caller can tell 'no members' apart from 'ruleset not applied'.
+
+import { popen, readfile, stat } from 'fs';
+import { cursor } from 'uci';
+
+const ubus = require('ubus').connect();
+
+const NFT_TABLE = 'mwan3';
+const NFT_FAMILY = { '4': 'ip', '6': 'ip6' };
+const NFT_CONNECTED_SET = 'mwan3_connected';
+
+const STATUS_DIR = '/var/run/mwan3';
+const APPLIED_STATE_FILE = STATUS_DIR + '/nft/applied';
+const MASK_FILE = STATUS_DIR + '/mmx_mask';
+const POLICY_SNAPSHOT_FILE = STATUS_DIR + '/nft/policies';
+
+// The driver publishes one immutable generation directory and points 'current'
+// at it (relative symlink replaced atomically). Everything a request reports is
+// read from that single directory, so the backend block, the mask and the
+// policies can never describe different generations.
+const NFT_STATE_DIR = STATUS_DIR + '/nft';
+const COMMITTED_LINK = NFT_STATE_DIR + '/current';
+const COMMITTED_TARGET_RE = /^generation\.[0-9]+$/;
+
+function get_str_raw(iface, property) {
+	return readfile(sprintf('/var/run/mwan3track/%s/%s', iface, property));
+}
+
+function get_str(iface, property) {
+	return rtrim(get_str_raw(iface, property), '\n');
+}
+
+function get_int(iface, property) {
+	return int(get_str(iface, property)) || 0;
+}
+
+function get_uptime() {
+	return int(split(readfile('/proc/uptime'), '.', 2)[0]);
+}
+
+function get_x_time(uptime, iface, property) {
+	let t = get_int(iface, property);
+	if (t > 0) {
+		t = uptime - t;
+	}
+	return t;
+}
+
+function ucibool(val) {
+	switch (val) {
+		case 'yes':
+		case 'on':
+		case 'true':
+		case 'enabled':
+			return true;
+		default:
+			return !!int(val);
+	}
+}
+
+function get_mwan3track_status(iface, uci_track_ips, procd) {
+	if (length(uci_track_ips) == 0) {
+		return 'disabled';
+	}
+	if (procd?.[sprintf('track_%s', iface)]?.running) {
+		const started = get_str(iface, 'STARTED');
+		switch (started) {
+			case '0':
+				return 'paused';
+			case '1':
+				return 'active';
+			default:
+				return 'down';
+		}
+	}
+	return 'down';
+}
+
+// ------------------------------------------------------- nftables state ---
+
+let nft_binary = null;
+
+function nft_path() {
+	if (nft_binary == null) {
+		nft_binary = stat('/usr/sbin/nft') ? '/usr/sbin/nft' : 'nft';
+	}
+	return nft_binary;
+}
+
+// Runs nft and returns its stdout, or null when the command failed (missing
+// binary, unknown table/set, permission problem).
+function nft_run(args) {
+	const p = popen(sprintf('%s %s 2>/dev/null', nft_path(), args), 'r');
+	const out = p.read('all');
+	return p.close() == 0 ? out : null;
+}
+
+let nft_table_list = null;
+
+function nft_table_ready(version) {
+	if (nft_table_list == null) {
+		const out = nft_run('list tables');
+		nft_table_list = out == null ? [] : split(out, '\n');
+	}
+	const want = sprintf('table %s %s', NFT_FAMILY[version], NFT_TABLE);
+	for (let line in nft_table_list) {
+		if (trim(line) == want) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// 'elements = { a, b,\n\t c }' -> [ 'a', 'b', 'c' ] (nft wraps the list).
+function parse_set_elements(text) {
+	const m = match(text, /elements = \{([^}]*)\}/s);
+	const elements = [];
+	if (m == null) {
+		return elements;
+	}
+	for (let item in split(m[1], ',')) {
+		const elem = trim(item);
+		if (length(elem)) {
+			push(elements, elem);
+		}
+	}
+	return elements;
+}
+
+// Policy members are encoded by the rule generator as the rule comment
+// '<iface> <weight> <total>'. 'out <iface> <device>' comments belong to the
+// policy chain redirection rules and are not members.
+function parse_policies(text) {
+	const policies = {};
+	let chain = null;
+
+	for (let line in split(text, '\n')) {
+		const stripped = trim(line);
+
+		if (stripped == '}') {
+			chain = null;
+			continue;
+		}
+
+		const chain_match = match(stripped, /^chain (\S+) \{/);
+		if (chain_match != null) {
+			chain = chain_match[1];
+			// A policy exists even when it has no member (blackhole, ...), the
+			// same way the iptables backend listed it.
+			if (substr(chain, 0, 13) == 'mwan3_policy_') {
+				const policy = substr(chain, 13);
+				if (!exists(policies, policy)) {
+					policies[policy] = [];
+				}
+			}
+			continue;
+		}
+
+		if (chain == null || substr(chain, 0, 13) != 'mwan3_policy_') {
+			continue;
+		}
+
+		const comment_match = match(stripped, /comment "([^"]*)"/);
+		if (comment_match == null) {
+			continue;
+		}
+
+		const parts = split(trim(comment_match[1]), ' ');
+		if (length(parts) != 3 || parts[0] == 'out') {
+			continue;
+		}
+
+		const weight = int(parts[1]);
+		const total = int(parts[2]);
+		if (weight < 0 || total <= 0) {
+			continue;
+		}
+
+		const policy = substr(chain, 13);
+		if (!exists(policies, policy)) {
+			policies[policy] = [];
+		}
+		push(policies[policy], {
+			'interface': parts[0],
+			'percent': weight * 100.0 / total,
+		});
+	}
+
+	return policies;
+}
+
+// Committed policies are recorded by the transaction as one
+// 'policy <4|6> <name> <iface> <weight> <total>' line per member. This stays
+// readable whatever the ruleset encodes (per member rules, random map, ...).
+function parse_policy_snapshot(text, version) {
+	const policies = {};
+
+	for (let line in split(text, '\n')) {
+		const parts = split(trim(line), ' ');
+		if (parts[0] != 'policy' || parts[1] != version) {
+			continue;
+		}
+
+		// 'policy <4|6> <name>' records a policy without members.
+		if (length(parts) == 3) {
+			if (!exists(policies, parts[2])) {
+				policies[parts[2]] = [];
+			}
+			continue;
+		}
+
+		if (length(parts) != 6) {
+			continue;
+		}
+
+		const weight = int(parts[4]);
+		const total = int(parts[5]);
+		if (weight < 0 || total <= 0) {
+			continue;
+		}
+
+		const policy = parts[2];
+		if (!exists(policies, policy)) {
+			policies[policy] = [];
+		}
+		push(policies[policy], {
+			'interface': parts[3],
+			'percent': weight * 100.0 / total,
+		});
+	}
+
+	return policies;
+}
+
+function get_connected_ips(version) {
+	if (!nft_table_ready(version)) {
+		return [];
+	}
+	const out = nft_run(sprintf('list set %s %s %s', NFT_FAMILY[version],
+		NFT_TABLE, NFT_CONNECTED_SET));
+	return out == null ? [] : parse_set_elements(out);
+}
+
+// -------------------------------------------------------------- backend ---
+
+function get_package_version() {
+	const opkg = readfile('/usr/lib/opkg/status');
+	if (opkg) {
+		const m = match(opkg, /Package: mwan3\nVersion: (\S+)/);
+		if (m != null) {
+			return m[1];
+		}
+	}
+	const apk = readfile('/lib/apk/db/installed');
+	if (apk) {
+		const m = match(apk, /\nP:mwan3\nV:(\S+)/);
+		if (m != null) {
+			return m[1];
+		}
+	}
+	return 'unknown';
+}
+
+// The running ruleset records the mask it was built with; fall back to the
+// configured value when the backend has not published one yet.
+// Resolve 'committed' once per request; a bare 'generation.<n>' target keeps the
+// pointer from escaping the state directory.
+let committed_cache = null;
+let committed_cached = false;
+let committed_target = null;
+
+function committed_dir() {
+	if (!committed_cached) {
+		committed_cached = true;
+		const link = popen(sprintf('readlink %s', COMMITTED_LINK), 'r');
+		const target = trim(link.read('all') ?? '');
+		link.close();
+		committed_target = target;
+		if (length(target) && match(target, COMMITTED_TARGET_RE) != null) {
+			const dir = sprintf('%s/%s', NFT_STATE_DIR, target);
+			if (stat(dir) != null) {
+				committed_cache = dir;
+			}
+		}
+	}
+	return committed_cache;
+}
+
+// True when the driver moved 'current' while this request was being served, so
+// the answer would mix two generations.
+function committed_changed() {
+	const link = popen(sprintf('readlink %s', COMMITTED_LINK), 'r');
+	const now = trim(link.read('all') ?? '');
+	link.close();
+	return now != (committed_target ?? '');
+}
+
+function state_file(name, legacy) {
+	const dir = committed_dir();
+	if (dir != null) {
+		return sprintf('%s/%s', dir, name);
+	}
+	return legacy;
+}
+
+function get_live_mask() {
+	const raw = readfile(state_file('mmx_mask', MASK_FILE));
+	if (raw) {
+		const mask = trim(raw);
+		if (length(mask)) {
+			return mask;
+		}
+	}
+	return cursor().get('mwan3', 'globals', 'mmx_mask') || null;
+}
+
+// The rule generator records the last applied ruleset generation in
+// APPLIED_STATE_FILE as 'gen=<n> status=<ok|failed> ts=<epoch>'.
+function get_applied_state() {
+	const state = { 'gen': null, 'status': 'unknown', 'ts': null };
+	const text = readfile(state_file('applied', APPLIED_STATE_FILE));
+	if (!text) {
+		return state;
+	}
+	for (let field in split(trim(text), ' ')) {
+		const pair = split(field, '=', 2);
+		if (length(pair) != 2) {
+			continue;
+		}
+		switch (pair[0]) {
+			case 'gen':
+				state.gen = int(pair[1]);
+				break;
+			case 'status':
+				state.status = pair[1];
+				break;
+			case 'ts':
+				state.ts = int(pair[1]);
+				break;
+		}
+	}
+	return state;
+}
+
+// One generation per ubus request: the backend block and the policies must
+// describe the same applied ruleset even if the driver replaces it mid-call.
+let request_state = null;
+
+function current_state() {
+	if (request_state == null) {
+		request_state = get_applied_state();
+	}
+	return request_state;
+}
+
+// Kernel marker: every family owns chain mwan3_meta with
+// comment "mwan3-gen=<n>". A table without it (a stopped backend keeps only
+// third-party sets) is not an applied mwan3 ruleset.
+function marker_gen(version) {
+	const out = nft_run(sprintf('list chain %s %s mwan3_meta', NFT_FAMILY[version], NFT_TABLE));
+	if (out == null) {
+		return null;
+	}
+	const m = match(out, /comment "mwan3-gen=([0-9]+)"/);
+	return m == null ? null : int(m[1]);
+}
+
+// The committed generation: current must name a positive generation directory.
+function committed_generation() {
+	if (committed_dir() == null) {
+		return null;
+	}
+	const m = match(committed_target ?? '', /^generation\.([0-9]+)$/);
+	if (m == null) {
+		return null;
+	}
+	const gen = int(m[1]);
+	return gen > 0 ? gen : null;
+}
+
+// Same contract as the core readiness check: one valid committed generation and
+// the marker of every enabled family naming exactly that generation. Absent
+// tables, markerless tables left by a stopped service, query errors and mixed
+// generations are all false.
+function backend_ready() {
+	const gen = committed_generation();
+	if (gen == null) {
+		return false;
+	}
+	if (marker_gen('4') != gen) {
+		return false;
+	}
+	const ipv6_kernel = readfile('/proc/net/if_inet6') != null;
+	if (!ipv6_kernel) {
+		return true;
+	}
+	return marker_gen('6') == gen;
+}
+
+// The optional 'gen <n>' line ties a snapshot to the ruleset generation it was
+// committed with; without one the snapshot cannot be checked against the live
+// table.
+function parse_policy_snapshot_gen(text) {
+	const m = match(text, /(^|\n)gen (\d+)(\n|$)/);
+	return m == null ? null : int(m[2]);
+}
+
+function get_policies(version) {
+	// A snapshot left behind by a stopped or half-started backend must never be
+	// reported as the current policies.
+	if (!nft_table_ready(version)) {
+		return {};
+	}
+
+	// Prefer the snapshot the backend committed with the live ruleset: it stays
+	// correct when the ruleset stops carrying one rule per member. It is only
+	// trusted while the applied generation is healthy and matches it.
+	const state = current_state();
+	if (state.status == 'ok') {
+		const snapshot = readfile(state_file('policies', POLICY_SNAPSHOT_FILE));
+		if (snapshot) {
+			const gen = parse_policy_snapshot_gen(snapshot);
+			// Frozen contract: a snapshot without its own generation header can
+			// never be attributed to the live ruleset, so it is not trusted.
+			if (gen != null && state.gen != null && gen == state.gen) {
+				return parse_policy_snapshot(snapshot,
+					NFT_FAMILY[version] == 'ip' ? '4' : '6');
+			}
+		}
+	}
+
+	const out = nft_run(sprintf('list table %s %s', NFT_FAMILY[version], NFT_TABLE));
+	return out == null ? {} : parse_policies(out);
+}
+
+function get_backend() {
+	const ipv4 = marker_gen('4') != null;
+	const ipv6 = marker_gen('6') != null;
+	const applied = current_state();
+
+	return {
+		'type': 'nftables',
+		'version': get_package_version(),
+		'ready': backend_ready(),
+		'ipv4': ipv4,
+		'ipv6': ipv6,
+		'mask': get_live_mask(),
+		'gen': applied.gen,
+		'status': applied.status,
+	};
+}
+
+// ----------------------------------------------------------- interfaces ---
+
+function interfaces_status(request) {
+	const uci = cursor();
+	const procd = ubus.call('service', 'list', { 'name': 'mwan3' })?.mwan3?.instances;
+	const interfaces = {};
+	uci.foreach('mwan3', 'interface', intf => {
+		const ifname = intf['.name'];
+		if (request.args.interface != null && request.args.interface != ifname) {
+			return;
+		}
+		const netstatus = ubus.call(sprintf('network.interface.%s', ifname), 'status', {});
+		const uptime = get_uptime();
+		const uci_track_ips = intf['track_ip'];
+		const track_status = get_mwan3track_status(ifname, uci_track_ips, procd);
+		const track_ips = [];
+		for (let ip in uci_track_ips) {
+			push(track_ips, {
+				'ip': ip,
+				'status': get_str(ifname, sprintf('TRACK_%s', ip)) || 'unknown',
+				'latency': get_int(ifname, sprintf('LATENCY_%s', ip)),
+				'packetloss': get_int(ifname, sprintf('LOSS_%s', ip)),
+			});
+		}
+		interfaces[ifname] = {
+			'age': get_x_time(uptime, ifname, 'TIME'),
+			'online': get_x_time(uptime, ifname, 'ONLINE'),
+			'offline': get_x_time(uptime, ifname, 'OFFLINE'),
+			'uptime': netstatus?.uptime || 0,
+			'score': get_int(ifname, 'SCORE'),
+			'lost': get_int(ifname, 'LOST'),
+			'turn': get_int(ifname, 'TURN'),
+			'status': get_str(ifname, 'STATUS') || 'unknown',
+			'enabled': ucibool(intf['enabled']),
+			'running': track_status == 'active',
+			'tracking': track_status,
+			'up': netstatus?.up || false,
+			'track_ip': track_ips,
+		};
+	});
+	return interfaces;
+}
+
+// One complete answer, built from a single pinned generation. The caller
+// re-runs it wholesale when the driver replaced the ruleset meanwhile.
+function build_status(request) {
+	nft_table_list = null;
+	request_state = null;
+	committed_cache = null;
+	committed_cached = false;
+	committed_target = null;
+
+	const backend = get_backend();
+	switch (request.args.section) {
+		case 'connected':
+			return {
+				'backend': backend,
+				'connected': {
+					'ipv4': get_connected_ips('4'),
+					'ipv6': get_connected_ips('6'),
+				},
+			};
+		case 'policies':
+			return {
+				'backend': backend,
+				'policies': {
+					'ipv4': get_policies('4'),
+					'ipv6': get_policies('6'),
+				},
+			};
+		case 'interfaces':
+			return {
+				'backend': backend,
+				'interfaces': interfaces_status(request),
+			};
+		default:
+			return {
+				'backend': backend,
+				'interfaces': interfaces_status(request),
+				'connected': {
+					'ipv4': get_connected_ips('4'),
+					'ipv6': get_connected_ips('6'),
+				},
+				'policies': {
+					'ipv4': get_policies('4'),
+					'ipv6': get_policies('6'),
+				},
+			};
+	}
+}
+
+// One request may still catch the driver mid-replacement: retry the whole
+// answer once on the new generation, and refuse to pretend otherwise if the
+// pointer moves again.
+function status_answer(request) {
+	let result = build_status(request);
+	if (committed_changed()) {
+		result = build_status(request);
+		if (committed_changed()) {
+			// A stale answer cannot also claim the backend is ready: consumers
+			// (LuCI) act on ready before they ever look at stale.
+			result.backend['stale'] = true;
+			result.backend['status'] = 'stale';
+			result.backend['ready'] = false;
+		}
+	}
+	return result;
+}
+
+const methods = {
+	status: {
+		args: {
+			section: 'section',
+			interface: 'interface'
+		},
+		call: function (request) {
+			return status_answer(request);
+		}
+	}
+};
+
+return { 'mwan3': methods };

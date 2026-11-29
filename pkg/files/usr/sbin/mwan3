@@ -1,0 +1,398 @@
+#!/bin/sh
+
+. /lib/functions.sh
+. /usr/share/libubox/jshn.sh
+. /lib/functions/network.sh
+. /lib/mwan3/mwan3.sh
+
+command_help() {
+	local cmd="$1"
+	local help="$2"
+
+	echo "$(printf "%-25s%s" "${cmd}" "${help}")"
+}
+
+help()
+{
+	cat <<EOF
+Syntax: mwan3 [command]
+
+Available commands:
+EOF
+	command_help "start" "Load nftables rules, ip rules and ip routes"
+	command_help "stop" "Unload nftables rules, ip rules and ip routes"
+	command_help "restart" "Reload nftables rules, ip rules and ip routes"
+	command_help "ifup <iface>" "Load rules and routes for specific interface"
+	command_help "ifdown <iface>" "Unload rules and routes for specific interface"
+	command_help "interfaces" "Show interfaces status"
+	command_help "policies" "Show currently active policy"
+	command_help "connected" "Show directly connected networks"
+	command_help "rules" "Show active rules"
+	command_help "status" "Show all status"
+	command_help "internal <ipv4|ipv6>" "Show internal configuration <default: ipv4>"
+	command_help "use <iface> <cmd>" "Run a command bound to <iface> and avoid mwan3 rules"
+}
+
+# Status output comes from the nftables backend; say so instead of printing an
+# empty status when the ruleset is not loaded at all.
+mwan3_cli_backend_missing()
+{
+	if type mwan3_nft_report_ready >/dev/null 2>&1; then
+		mwan3_nft_report_ready && return 1
+		return 0
+	fi
+
+	# Fallback without the report module: the kernel marker of every enabled
+	# family must name the committed generation. A leftover third-party table
+	# (stopped backend keeps its sets) carries no marker and is not running.
+	local nft_bin target gen m4 m6
+	nft_bin=$(command -v nft) || return 0
+	target=$(readlink /var/run/mwan3/nft/current 2>/dev/null) || return 0
+	case "$target" in
+		generation.*) ;;
+		*) return 0 ;;
+	esac
+	gen=${target#generation.}
+	case "$gen" in
+		''|0|0*|*[!0-9]*) return 0 ;;
+	esac
+	m4=$($nft_bin list chain ip mwan3 mwan3_meta 2>/dev/null |
+		sed -n 's/.*comment "mwan3-gen=\([0-9][0-9]*\)".*/\1/p' | head -n 1)
+	[ "$m4" = "$gen" ] || return 0
+	if [ "${NO_IPV6:-0}" -eq 0 ]; then
+		m6=$($nft_bin list chain ip6 mwan3 mwan3_meta 2>/dev/null |
+			sed -n 's/.*comment "mwan3-gen=\([0-9][0-9]*\)".*/\1/p' | head -n 1)
+		[ "$m6" = "$gen" ] || return 0
+	fi
+	return 1
+}
+
+# Lifecycle changes must go through the nftables driver: the upstream path tore
+# live state down before the new configuration had been validated.
+mwan3_cli_require_driver()
+{
+	type mwan3_nft_service_reload >/dev/null 2>&1 && return 0
+
+	echo "mwan3: nftables driver not available (mwan3_nft_service_reload missing)" >&2
+	return 1
+}
+
+# Report commands must not look like an empty configuration: when the ruleset is
+# not loaded they print no headers at all and return non-zero, so a caller can
+# tell "not running" from "no entries".
+mwan3_cli_warn_backend()
+{
+	mwan3_cli_backend_missing || return 0
+	echo "mwan3: nftables backend not running (table ip mwan3 / ip6 mwan3 missing)" >&2
+	return 1
+}
+
+ifdown() {
+	if [ -z "$1" ]; then
+		echo "Error: Expecting interface. Usage: mwan3 ifdown <interface>"
+		exit 0
+	fi
+
+	if [ -n "$2" ]; then
+		echo "Error: Too many arguments. Usage: mwan3 ifdown <interface>"
+		exit 0
+	fi
+
+	mwan3_cli_require_driver || return 1
+	mwan3_interface_hotplug_shutdown "$1" 1
+}
+
+ifup() {
+	if [ -z "$1" ]; then
+		echo "Expecting interface. Usage: mwan3 ifup <interface>"
+		exit 0
+	fi
+
+	if [ -n "$2" ]; then
+		echo "Too many arguments. Usage: mwan3 ifup <interface>"
+		exit 0
+	fi
+
+	mwan3_cli_require_driver || return 1
+	mwan3_ifup "$1" "cmd"
+}
+
+# One report command must describe one generation: pin the committed pointer
+# for the whole command, and if the driver replaced it meanwhile, discard the
+# output and run the report once more instead of mixing two generations.
+mwan3_cli_report() {
+	local body=$1 tries=0 out rc
+
+	if ! type mwan3_nft_report_pin >/dev/null 2>&1; then
+		"$body"
+		return
+	fi
+
+	while :; do
+		mwan3_nft_report_pin
+		out=$("$body")
+		rc=$?
+		if ! mwan3_nft_report_stale; then
+			mwan3_nft_report_unpin
+			printf '%s\n' "$out"
+			return "$rc"
+		fi
+		mwan3_nft_report_unpin
+		tries=$((tries + 1))
+		if [ "$tries" -ge 2 ]; then
+			echo "mwan3: backend changed while reporting; output withheld" >&2
+			return 1
+		fi
+	done
+}
+
+interfaces_body()
+{
+	config_load mwan3
+
+	echo "Interface status:"
+	config_foreach mwan3_report_iface_status interface
+	echo
+}
+
+interfaces()
+{
+	mwan3_cli_warn_backend || return 1
+	mwan3_cli_report interfaces_body
+}
+
+policies_body()
+{
+	echo "Current ipv4 policies:"
+	mwan3_report_policies_v4
+	echo
+	[ $NO_IPV6 -ne 0 ] && return
+	echo "Current ipv6 policies:"
+	mwan3_report_policies_v6
+	echo
+}
+
+policies()
+{
+	mwan3_cli_warn_backend || return 1
+	mwan3_cli_report policies_body
+}
+
+connected_body()
+{
+	echo "Directly connected ipv4 networks:"
+	mwan3_report_connected_v4
+	echo
+	[ $NO_IPV6 -ne 0 ] && return
+	echo "Directly connected ipv6 networks:"
+	mwan3_report_connected_v6
+	echo
+}
+
+connected()
+{
+	mwan3_cli_warn_backend || return 1
+	mwan3_cli_report connected_body
+}
+
+rules_body()
+{
+	echo "Active ipv4 user rules:"
+	mwan3_report_rules_v4
+	echo
+	[ $NO_IPV6 -ne 0 ] && return
+	echo "Active ipv6 user rules:"
+	mwan3_report_rules_v6
+	echo
+}
+
+rules()
+{
+	mwan3_cli_warn_backend || return 1
+	mwan3_cli_report rules_body
+}
+
+status_body()
+{
+	interfaces_body
+	policies_body
+	connected_body
+	rules_body
+}
+
+status()
+{
+	mwan3_cli_warn_backend || return 1
+	mwan3_cli_report status_body
+}
+internal()
+{
+	local family="$1"
+	local dash="-------------------------------------------------"
+
+	if [ -f "/etc/openwrt_release" ]; then
+		. /etc/openwrt_release
+	fi
+
+	local nft_family ip output
+
+	if [ "$family" = "ipv6" ]; then
+		nft_family="ip6"
+		ip="$IP6"
+	else
+		nft_family="ip"
+		ip="$IP4"
+	fi
+
+	echo "Software-Version"
+	echo "$dash"
+
+	if [ "$DISTRIB_RELEASE" != "" ]; then
+		echo "OpenWrt - $DISTRIB_RELEASE"
+	else
+		echo "OpenWrt - unknown"
+	fi
+
+	echo ""
+	echo "Output of \"$ip a show\""
+	echo "$dash"
+	output="$($ip a show)"
+	if [ "$output" != "" ]; then
+		echo "$output"
+	else
+		echo "No data found"
+	fi
+
+	echo ""
+	echo "Output of \"$ip route show\""
+	echo "$dash"
+	output="$($ip route show)"
+	if [ "$output" != "" ]; then
+		echo "$output"
+	else
+		echo "No data found"
+	fi
+
+	echo ""
+	echo "Output of \"$ip rule show\""
+	echo "$dash"
+	output="$($ip rule show)"
+	if [ "$output" != "" ]; then
+		echo "$output"
+	else
+		echo "No data found"
+	fi
+
+	echo ""
+	echo "Output of \"$ip route list table 1-250\""
+	echo "$dash"
+	local dump=0
+	for i in $(seq 1 250); do
+		output=$($ip route list table $i 2>/dev/null)
+		if [ "$output" != "" ];then
+			dump=1
+			echo "Routing table $i:"
+			echo "$output"
+			echo ""
+		fi
+	done
+	if [ "$dump" = "0" ]; then
+		echo "No data found"
+		echo ""
+	fi
+
+	echo "Output of \"nft list table $nft_family mwan3\""
+	echo "$dash"
+	output="$(nft list table $nft_family mwan3 2>/dev/null)"
+	if [ "$output" != "" ]; then
+		echo "$output"
+	else
+		echo "No data found"
+	fi
+}
+
+start() {
+	mwan3_cli_require_driver || return 1
+	/etc/init.d/mwan3 enable
+	/etc/init.d/mwan3 start
+}
+
+stop() {
+	mwan3_cli_require_driver || return 1
+	/etc/init.d/mwan3 disable
+	/etc/init.d/mwan3 stop
+}
+
+restart() {
+	mwan3_cli_require_driver || return 1
+	/etc/init.d/mwan3 enable
+
+	# procd-safe reload: upstream reload_service is `stop; start`, which tears
+	# down the live ruleset before the new configuration is validated. Require
+	# the nft-aware implementation that applies first and keeps the old table on
+	# failure (this package ships it; 2.12.x upstream does not).
+	if ! sed -n '/^reload_service()/,/^}/p' /etc/init.d/mwan3 2>/dev/null |
+		grep -q 'mwan3_nft_service_reload'; then
+		echo "mwan3: /etc/init.d/mwan3 reload_service is not nft-aware (stop/start); refusing restart" >&2
+		return 1
+	fi
+
+	/etc/init.d/mwan3 reload
+}
+
+use() {
+	# Run a command with the device, src_ip and fwmark set to avoid processing by mwan3
+	# firewall rules
+
+	local interface device src_ip family
+
+	interface=$1 ; shift
+	[ -z "$*" ] && echo "no command specified for mwan3 use" >&2 && return
+	network_get_device device $interface
+	[ -z "$device" ] && echo "could not find device for $interface" >&2 && return
+
+	mwan3_get_src_ip src_ip $interface
+	[ -z "$src_ip" ] && echo "could not find src_ip for $interface" >&2 && return
+
+	config_get family $interface family
+	[ -z "$family" ] && echo "could not find family for $interface. Using ipv4." >&2 && family='ipv4'
+
+	echo "Running '$*' with DEVICE=$device SRCIP=$src_ip FWMARK=$MMX_DEFAULT FAMILY=$family" >&2
+	# if a program (not a shell builtin) is run: use "exec" for allowing direct process control
+	if [ -x "$(command -v "$1")" ]; then
+		set -- exec "$@"
+	fi
+	FAMILY=$family DEVICE=$device SRCIP=$src_ip FWMARK=$MMX_DEFAULT LD_PRELOAD=/lib/mwan3/libwrap_mwan3_sockopt.so.1.0 "$@"
+}
+
+case "$1" in
+	stop)
+		# A broken configuration must not block cleanup: the driver stops from its
+		# own committed ledger, so stop never reads the current UCI first.
+		stop
+		status="$?"
+	;;
+	ifup|ifdown|interfaces|policies|connected|rules|status|start|restart|internal)
+		if ! mwan3_init; then
+			echo "mwan3: backend init failed" >&2
+			exit 1
+		fi
+		"$@"
+		status="$?"
+	;;
+	use)
+		if ! mwan3_init; then
+			echo "mwan3: backend init failed" >&2
+			exit 1
+		fi
+		"$@"
+		# Propagate mwan3 use command exit code
+		exit "$?"
+	;;
+	*)
+		help
+		status=0
+	;;
+esac
+
+exit "$status"

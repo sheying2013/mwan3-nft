@@ -1,0 +1,301 @@
+#!/bin/sh /etc/rc.common
+
+. "${IPKG_INSTROOT}/lib/functions/network.sh"
+. "${IPKG_INSTROOT}/lib/mwan3/mwan3.sh"
+. "${IPKG_INSTROOT}/lib/mwan3/nft.sh"
+
+START=19
+USE_PROCD=1
+SCRIPTNAME="mwan3-init"
+
+service_running() {
+	# mwan3_init creates MWAN3_STATUS_DIR as preparation, so its presence is
+	# not evidence of a live dataplane. Running means the committed generation
+	# the driver keeps is present, its tables are installed, and procd still
+	# has at least one instance for this service. A failed last reload still
+	# counts while the previous generation and instances are live.
+	local instances
+
+	[ -e "$MWAN3_NFT_DIR/current/routes" ] || return 1
+	mwan3_nft_ready || return 1
+	instances=$(service_instances) || return 1
+	[ -n "$instances" ] || return 1
+	service_has_running_instance "$instances"
+}
+
+service_has_running_instance() {
+	local instances json instance
+
+	instances=$1
+	command -v jsonfilter >/dev/null 2>&1 || return 1
+	json=$(ubus call service list '{"name":"mwan3"}') || return 1
+	for instance in $instances; do
+		printf '%s' "$json" | jsonfilter -e "@.mwan3.instances['$instance'].running" 2>/dev/null | grep -qx true && return 0
+	done
+	return 1
+}
+
+reload_uci_config() {
+	# The driver commits under its own lock in a subshell. Bind this parent to
+	# that exact commit: the generation records the digest of the UCI it built
+	# from, and a config that changes while we re-read must not be reconciled
+	# against the already committed dataplane.
+	local committed before after
+
+	committed=$(mwan3_nft_service_committed_digest) || {
+		LOG err "cannot read committed mwan3 config digest"
+		return 1
+	}
+	before=$(mwan3_nft_config_digest) || {
+		LOG err "cannot read mwan3 config digest before reload"
+		return 1
+	}
+	config_load mwan3 || {
+		LOG err "failed to reload mwan3 config after backend commit"
+		return 1
+	}
+	after=$(mwan3_nft_config_digest) || {
+		LOG err "cannot read mwan3 config digest after reload"
+		return 1
+	}
+	[ "$before" = "$after" ] || {
+		LOG err "mwan3 config changed while re-reading; keeping committed dataplane; reload required"
+		return 1
+	}
+	[ "$after" = "$committed" ] || {
+		LOG err "loaded mwan3 config digest $after differs from committed $committed; keeping committed dataplane; reload required"
+		return 1
+	}
+}
+
+tracker_config_hash() {
+	local cfg
+
+	cfg=$(uci -q show "mwan3.$1" 2>/dev/null) || return 1
+	[ -n "$cfg" ] || return 1
+	printf '%s' "$cfg" | md5sum | cut -d' ' -f1
+}
+
+start_tracker() {
+	local enabled interface track_ip hash
+	interface=$1
+	config_get_bool enabled $interface 'enabled' '0'
+	[ $enabled -eq 0 ] && return 0
+	config_get track_ip $interface track_ip
+	[ -n "$track_ip" ] || return 0
+	hash=$(tracker_config_hash "$interface") || return 1
+
+	procd_open_instance "track_${interface}" || return 1
+	procd_set_param command /usr/sbin/mwan3track $interface || return 1
+	# procd restarts an instance only when its env changes: this token makes
+	# an edited track_ip/interval/reliability restart exactly that tracker.
+	procd_set_param env MWAN3_TRACK_HASH="$hash" || return 1
+	procd_set_param respawn || return 1
+	procd_close_instance
+}
+
+start_rtmon() {
+	procd_open_instance "$1" || return 1
+	procd_set_param command /usr/sbin/mwan3rtmon "${1#rtmon_}" || return 1
+	procd_set_param respawn || return 1
+	procd_close_instance
+}
+
+service_instances() {
+	local json
+
+	json=$(ubus call service list '{"name":"mwan3"}' 2>/dev/null) || return 1
+	printf '%s' "$json" | tr -d ' \t\n' |
+		grep -oE '"(track_[A-Za-z0-9_.-]*|rtmon_ipv[46])":\{' |
+		cut -d: -f1 | tr -d '"'
+}
+# Reload reconciles the mwan3 procd instance set in place. rc.common already
+# holds the procd lock, so nothing here restarts procd or re-enters init.
+# Every desired instance goes out in one "service add" (a merge: procd never
+# prunes on add) and procd restarts only the instances whose env token
+# changed, so untouched trackers keep their current link state.
+collect_tracker() {
+	local enabled interface track_ip
+	interface=$1
+	config_get_bool enabled $interface 'enabled' '0'
+	[ $enabled -eq 1 ] || return 0
+	config_get track_ip $interface track_ip
+	[ -n "$track_ip" ] || return 0
+
+	_reconcile_trackers="$_reconcile_trackers $interface"
+	_reconcile_desired="$_reconcile_desired track_$interface"
+}
+
+reconcile_instances() {
+	local iface instance instances rc=0
+
+	reload_uci_config || return 1
+	_reconcile_trackers=''
+	_reconcile_desired=' rtmon_ipv4'
+	[ -f /proc/net/if_inet6 ] && _reconcile_desired="$_reconcile_desired rtmon_ipv6"
+	config_foreach collect_tracker interface
+
+	procd_open_service mwan3 "$initscript"
+	start_rtmon rtmon_ipv4 || rc=1
+	if [ -f /proc/net/if_inet6 ]; then
+		start_rtmon rtmon_ipv6 || rc=1
+	fi
+	for iface in $_reconcile_trackers; do
+		start_tracker "$iface" || rc=1
+	done
+	[ $rc -eq 0 ] || {
+		LOG err "failed to prepare mwan3 procd instance set; not committing a partial set"
+		return 1
+	}
+	procd_close_service add || {
+		LOG err "failed to apply mwan3 procd instance set"
+		rc=1
+	}
+
+	instances=$(service_instances) || {
+		LOG err "failed to query mwan3 instances from procd"
+		return 1
+	}
+
+	for instance in $instances; do
+		case " $_reconcile_desired " in
+			*" $instance "*) continue ;;
+		esac
+		LOG notice "mwan3: removing stale instance $instance"
+		procd_kill mwan3 "$instance" || {
+			LOG err "failed to remove stale instance $instance"
+			rc=1
+		}
+	done
+
+	return $rc
+}
+
+mwan3_start_rc=0
+
+# rc.common's rc_procd() would send procd_close_service(set) after a failed
+# start; an empty/partial instance payload prunes the still-live old service.
+# This is the init process, not a long-lived controller: on failure exit with
+# the original status before that close can run. The old procd state is left
+# untouched, the process exit releases the lock, and rc remains non-zero.
+start_service() {
+	# An unreadable procd service is not a reason to emit a partial set later.
+	ubus call service list '{"name":"mwan3"}' >/dev/null 2>&1 || {
+		LOG err "cannot query mwan3 procd service before start"
+		exit 1
+	}
+	_mwan3_start_service "$@"
+	mwan3_start_rc=$?
+	[ $mwan3_start_rc -eq 0 ] || exit $mwan3_start_rc
+	return 0
+}
+
+# rc.common's rc_procd() ignores start_service's status and returns
+# procd_close_service's, so a failed start looks successful unless this hook
+# reports it. It also refuses to report success without a live dataplane.
+service_started() {
+	local i=0
+
+	[ "$mwan3_start_rc" -eq 0 ] || return 1
+	# procd has just accepted the instance set; allow it a short bounded window
+	# to report a live instance, but never turn a missing/failed query into
+	# success.
+	while [ $i -lt 3 ]; do
+		service_running && return 0
+		i=$((i + 1))
+		[ $i -lt 3 ] && sleep 1
+	done
+	return 1
+}
+
+_mwan3_start_service() {
+	local iface rc=0
+
+	mwan3_init || {
+		LOG err "failed to initialise mwan3"
+		return 1
+	}
+
+	mwan3_nft_service_start || {
+		LOG err "failed to start mwan3 nftables backend"
+		return 1
+	}
+
+	reload_uci_config || return 1
+	_reconcile_trackers=''
+	config_foreach collect_tracker interface
+	for iface in $_reconcile_trackers; do
+		start_tracker "$iface" || rc=1
+	done
+	[ $rc -eq 0 ] || LOG err "mwan3 nftables rules are committed, but tracker instances failed to start"
+
+	start_rtmon rtmon_ipv4 || rc=1
+	if [ -f /proc/net/if_inet6 ]; then
+		start_rtmon rtmon_ipv6 || rc=1
+	fi
+	return $rc
+}
+
+mwan3_stop_rc=0
+
+stop_service() {
+	_mwan3_stop_service "$@"
+	mwan3_stop_rc=$?
+	return $mwan3_stop_rc
+}
+
+# rc.common's stop() calls stop_service, then procd_kill, then this hook.
+# Without it a failed backend stop is hidden by procd_kill's success.
+service_stopped() {
+	local instances
+
+	[ "$mwan3_stop_rc" -eq 0 ] || return 1
+	# The backend must actually be gone, and a failed procd_kill must not be
+	# hidden by stop_service having succeeded.
+	mwan3_nft_ready && return 1
+	instances=$(service_instances) || return 1
+	[ -n "$instances" ] || return 0
+	! service_has_running_instance "$instances"
+}
+
+_mwan3_stop_service() {
+	# Stopping must not depend on the current UCI being usable: the driver
+	# removes what its own ledger says it owns.
+	mwan3_init || LOG warn "mwan3 init failed, stopping with persisted state"
+
+	mwan3_nft_service_stop || {
+		LOG err "failed to stop mwan3 nftables backend"
+		return 1
+	}
+}
+
+reload_service() {
+	local reload_rc
+
+	mwan3_init || {
+		LOG err "failed to initialise mwan3"
+		return 1
+	}
+
+	mwan3_nft_service_reload
+	reload_rc=$?
+	[ $reload_rc -eq 0 ] || {
+		LOG err "failed to reload mwan3 nftables backend, previous ruleset kept"
+		return $reload_rc
+	}
+
+	reconcile_instances || return 1
+
+	# A full reload rebuilt every interface from config and live links, so a
+	# failed incremental event recorded by hotplug is no longer outstanding.
+	[ -s /var/run/mwan3-hotplug.failed ] && {
+		LOG notice "mwan3: clearing failed hotplug records after full reload"
+		: > /var/run/mwan3-hotplug.failed
+	}
+
+	return 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger 'mwan3'
+}

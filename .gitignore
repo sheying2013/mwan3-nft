@@ -1,0 +1,35 @@
+# Publish allowlist: everything else stays local.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/pkg/
+!/luci-app-mwan3/
+/pkg/*
+!/pkg/Makefile
+!/pkg/files/
+!/pkg/src/
+/luci-app-mwan3/*
+!/luci-app-mwan3/Makefile
+!/luci-app-mwan3/htdocs/
+!/luci-app-mwan3/root/
+!/luci-app-mwan3/po/
+
+# Never publish operational or authentication material.
+**/代码概要*
+**/reports/
+**/ops/
+**/tests/
+**/build-tools/
+**/.env*
+**/*secret*
+**/*credential*
+**/*.log
+**/*.bak
+**/*.pem
+**/*.key
+**/*.apk
+**/*.tar*
+**/*.png
+**/*.qcow2
+**/.DS_Store

@@ -1,0 +1,73 @@
+#!/bin/sh
+
+# Cross-APK admission gate: the migration wrapper gates the installed hook, but
+# an apk upgrade replaces this file. Any object here, including a dangling
+# symlink, blocks before any library is sourced. hotplug-call sources each hook
+# in its own subshell, so exit 0 cannot stop 16-mwan3-user or other hooks.
+{ [ -e /var/run/mwan3-migration/admission.block ] || [ -L /var/run/mwan3-migration/admission.block ]; } && exit 0
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+. /lib/mwan3/mwan3.sh
+. /lib/mwan3/nft.sh
+
+# procd.sh keys its lock on $initscript
+initscript=/etc/init.d/mwan3
+MWAN3_HOTPLUG_FAILURES=/var/run/mwan3-hotplug.failed
+. /lib/functions/procd.sh
+
+SCRIPTNAME="mwan3-hotplug"
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifdown" ] || [ "$ACTION" = "connected" ] || [ "$ACTION" = "disconnected" ] || exit 1
+[ -n "$INTERFACE" ] || exit 2
+[ "$FIRSTCONNECT" = "1" ] || [ "$MWAN3_SHUTDOWN" = "1" ] && exit 0
+
+if { [ "$ACTION" = "ifup" ] || [ "$ACTION" = "connected" ] ; } && [ -z "$DEVICE" ]; then
+	LOG notice "$ACTION called on $INTERFACE with no device set"
+	exit 3
+fi
+
+mwan3_init || {
+	LOG err "failed to initialise mwan3, skipping $ACTION event on $INTERFACE"
+	exit 5
+}
+
+/etc/init.d/mwan3 running || {
+	LOG notice "mwan3 hotplug $ACTION on $INTERFACE not called because globally disabled"
+	exit 0
+}
+
+mwan3_nft_ready || {
+	LOG warn "hotplug called on $INTERFACE before mwan3 has been set up"
+	exit 0
+}
+
+config_get_bool enabled $INTERFACE 'enabled' '0'
+[ "${enabled}" -eq 1 ] || {
+	LOG notice "mwan3 hotplug on $INTERFACE not called because interface disabled"
+	exit 0
+}
+
+LOG notice "Execute $ACTION event on interface $INTERFACE (${DEVICE:-unknown})"
+
+mwan3_nft_service_event "$ACTION" "$INTERFACE" "$DEVICE"
+result=$?
+
+case "$ACTION" in
+	ifup)
+		[ $result -eq 0 ] && procd_running mwan3 "track_$INTERFACE" && procd_send_signal mwan3 "track_$INTERFACE" USR2
+		;;
+	ifdown)
+		# Link truth comes first: a failed driver event must not keep the
+		# tracker probing a dead link. Recovery is a later full reload plus
+		# rtmon's kernel-driven refresh, not a retry loop in hotplug.
+		procd_running mwan3 "track_$INTERFACE" && procd_send_signal mwan3 "track_$INTERFACE" USR1
+		;;
+esac
+
+[ $result -eq 0 ] || {
+	LOG err "failed to apply $ACTION event on interface $INTERFACE"
+	printf '%s %s %s\n' "$ACTION" "$INTERFACE" "${DEVICE:--}" >> "$MWAN3_HOTPLUG_FAILURES"
+	exit 4
+}
+
+exit 0

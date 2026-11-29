@@ -1,0 +1,62 @@
+#!/bin/sh
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+. /lib/mwan3/mwan3.sh
+. /lib/mwan3/nft.sh
+
+trap_with_arg()
+{
+	func="$1" ; shift
+	pid="$1" ; shift
+	for sig ; do
+		# shellcheck disable=SC2064
+		trap "$func $sig $pid" "$sig"
+	done
+}
+
+func_trap()
+{
+	kill -${1} ${2} 2>/dev/null
+}
+
+main()
+{
+	local IP family line
+
+	mwan3_init || {
+		LOG err "failed to initialise mwan3"
+		exit 1
+	}
+
+	family=$1
+	[ -z "$family" ] && family=ipv4
+	if [ "$family" = "ipv6" ]; then
+		if [ ! -f /proc/net/if_inet6 ]; then
+			LOG warn "mwan3rtmon started for ipv6, but ipv6 not enabled on system"
+			exit 1
+		fi
+		IP="$IP6"
+	elif [ "$family" = "ipv4" ]; then
+		IP="$IP4"
+	else
+		LOG warn "mwan3rtmon started for invalid family - $family"
+		exit 1
+	fi
+
+	sh -c "echo \$\$; exec $IP monitor route" | {
+		read -r monitor_pid
+		trap_with_arg func_trap "$monitor_pid" SIGINT SIGTERM SIGKILL
+		while IFS='' read -r line; do
+			LOG debug "handling route update $family '$line'"
+			mwan3_nft_service_refresh_connected "$family" "$line" ||
+				LOG warn "failed to refresh connected networks after route update '$line'"
+		done
+	} &
+	child=$!
+	trap_with_arg func_trap "$child" SIGINT SIGTERM SIGKILL
+	mwan3_nft_service_refresh_connected "$family" ||
+		LOG warn "failed to refresh connected networks"
+	wait $child
+}
+main "$@"

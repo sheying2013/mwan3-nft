@@ -1,0 +1,336 @@
+#!/bin/sh
+#
+# Copyright (C) 2021 TDT AG <development@tdt.de>
+#
+# This is free software, licensed under the GNU General Public License v2.
+# See https://www.gnu.org/licenses/gpl-2.0.txt for more information.
+#
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+. /usr/share/libubox/jshn.sh
+
+IIF=1000
+FWMARK=2000
+ID=0
+
+usage() {
+	local status="$1"
+	local msg="$2"
+	if [ -n "$msg" ]; then
+		echo "$msg"
+		echo ""
+	fi
+	echo "Usage: $(basename "$0") <command>"
+	echo "command:"
+	echo "  diag:   diagnostic commands"
+	echo "  sets:   nftables set commands"
+	echo ""
+	echo "diag <command> <iface>"
+	echo "command:"
+	echo "  gateway <iface>:   ping interface gateway"
+	echo "  tracking <iface>:  ping interface tracking targets"
+	echo "  rules <iface>:     check interface routing rules"
+	echo "  routes <iface>:    check interface routing tables"
+	echo ""
+	echo "sets <command>"
+	echo "command:"
+	echo "  dump:     show address sets (family<TAB>name) usable in mwan3 rules"
+
+	exit "$status"
+}
+
+diag_gateway() {
+	local iface="$1"
+
+	local family gw dev
+
+	config_load mwan3
+	config_get family "$iface" family ipv4
+
+	if [ "$family" = "ipv6" ]; then
+		network_get_gateway6 gw "${iface}"
+
+		[ -z "$gw" ] && {
+			echo "No gateway for interface ${iface} found."
+			exit 2
+		}
+
+		# A link-local next hop is only reachable through its device.
+		network_get_device dev "${iface}" 2>/dev/null
+		case "$gw" in
+			fe80:*|FE80:*)
+				if [ -n "$dev" ]; then
+					mwan3 use "$iface" "ping6" "-c" "5" "-W" "1" "-I" "$dev" "$gw"
+				else
+					mwan3 use "$iface" "ping6" "-c" "5" "-W" "1" "$gw"
+				fi
+				;;
+			*)
+				mwan3 use "$iface" "ping6" "-c" "5" "-W" "1" "$gw"
+				;;
+		esac
+	else
+		network_get_gateway gw "${iface}"
+		[ -z "$gw" ] && network_get_gateway gw "${iface}_4"
+
+		[ -z "$gw" ] && {
+			echo "No gateway for interface ${iface} found."
+			exit 2
+		}
+
+		mwan3 use "$iface" "ping" "-c" "5" "-W" "1" "$gw"
+	fi
+
+	return 0
+}
+
+diag_tracking() {
+	local iface="$1"
+
+	checkips() {
+		local ip="$1"
+		local iface="$2"
+
+		case "$ip" in
+			*:*)
+				mwan3 use "$iface" "ping6" "-c" "5" "-W" "1" "$ip"
+				;;
+			*)
+				mwan3 use "$iface" "ping" "-c" "5" "-W" "1" "$ip"
+				;;
+		esac
+	}
+
+	config_load mwan3
+	config_list_foreach "$iface" "track_ip" checkips "$iface"
+}
+
+iface_number() {
+	local cfg="$1"
+	local iface="$2"
+
+	let number++
+
+	[ "$cfg" = "$iface" ] && {
+		ID="$number"
+	}
+}
+
+mask_to_mark() {
+	local id="$1" mask="$2"
+	local bit_msk bit_val result
+
+	bit_val=0
+	result=0
+
+	for bit_msk in $(seq 0 31); do
+		if [ $(((mask >> bit_msk) & 1)) = "1" ]; then
+			if [ $(((id >> bit_val) & 1)) = "1" ]; then
+				result=$((result | (1 << bit_msk)))
+			fi
+			bit_val=$((bit_val + 1))
+		fi
+	done
+
+	echo "$result"
+}
+
+diag_rules() {
+	local iface="$1"
+
+	local number=0
+	local id iif fwmark dev mask mark mask_hex mark_hex
+	local families family cmd label
+	local iif_rule fwmark_rule
+
+	config_load mwan3
+	config_foreach iface_number 'interface' "$iface"
+
+	[ "$ID" = "0" ] && {
+		echo "Unable to get mwan3 interface number for \"$iface\"."
+		exit 2
+	}
+
+	id="$ID"
+	iif=$((IIF + id))
+	fwmark=$((FWMARK + id))
+
+	network_get_device dev "$iface" 2>/dev/null
+	[ -z "$dev" ] && config_get dev "$iface" device
+
+	config_get mask globals mmx_mask '0x3F00'
+	mask=$((mask))
+	mark=$(mask_to_mark "$id" "$mask")
+	mark_hex=$(printf '0x%x' "$mark")
+	mask_hex=$(printf '0x%x' "$mask")
+
+	config_get family "$iface" family ipv4
+	[ "$family" = "ipv6" ] && families="6" || families="4"
+
+	for family in $families; do
+		if [ "$family" = "4" ]; then
+			cmd="ip rule"
+			label=""
+		else
+			cmd="ip -6 rule"
+			label="IPv6 "
+		fi
+
+		# Match the exact preference (first field, e.g. "1000:") and require the
+		# rule semantics: the iif rule must reference this interface device, the
+		# fwmark rule must carry the mark derived from the interface id and the
+		# configured mask. A bare substring grep also hits unrelated rules
+		# (pref 11000, mark 0x10000 etc).
+		iif_rule="$($cmd | awk -v p="${iif}:" -v d="$dev" '
+			index($0, p) == 1 {
+				if (d != "") {
+					if (index($0, "iif " d) > 0) print
+				}
+				else if (index($0, "iif ") > 0) print
+			}')
+
+		fwmark_rule="$($cmd | awk -v p="${fwmark}:" -v m="$mark_hex" -v k="$mask_hex" '
+			index($0, p) == 1 {
+				i = index($0, "fwmark ")
+				if (!i) next
+				split(substr($0, i + 7), a, " ")
+				n = split(a[1], b, "/")
+				if (b[1] != m) next
+				if (n > 1 && b[2] != k) next
+				print
+			}')
+
+		if [ -n "$fwmark_rule" ] && [ -n "$iif_rule" ]; then
+			echo "All required ${label}IP rules for interface \"$iface\" found"
+			echo "$fwmark_rule"
+			echo "$iif_rule"
+		elif [ -z "$fwmark_rule" ] && [ -n "$iif_rule" ]; then
+			echo "Only iif ${label}IP rule for interface \"$iface\" found"
+			echo "$iif_rule"
+		elif [ -n "$fwmark_rule" ] && [ -z "$iif_rule" ]; then
+			echo "Only fwmark ${label}IP rule for interface \"$iface\" found"
+			echo "$fwmark_rule"
+		else
+			echo "Missing fwmark and iif ${label}IP rule for interface \"$iface\""
+		fi
+	done
+}
+
+diag_routes() {
+	local iface="$1"
+
+	local families family cmd table
+
+	config_load mwan3
+	config_foreach iface_number 'interface' "$iface"
+
+	[ "$ID" = "0" ] && {
+		echo "Unable to get mwan3 interface number for \"$iface\"."
+		exit 2
+	}
+
+	config_get family "$iface" family ipv4
+	[ "$family" = "ipv6" ] && families="6" || families="4"
+
+	for family in $families; do
+		if [ "$family" = "4" ]; then
+			cmd="ip route list table $ID"
+		else
+			cmd="ip -6 route list table $ID"
+		fi
+
+		table="$($cmd)"
+
+		if [ "$family" = "6" ]; then
+			if [ -n "$table" ]; then
+				echo "Routing table \"$ID\" for interface \"$iface\" found (IPv6)"
+				echo "$table"
+			else
+				echo "Routing table \"$ID\" for interface \"$iface\" not found (IPv6)"
+			fi
+		elif [ -n "$table" ]; then
+			echo "Routing table \"$ID\" for interface \"$iface\" found"
+			echo "$table"
+		else
+			echo "Routing table \"$ID\" for interface \"$iface\" not found"
+		fi
+	done
+}
+
+diag_cmd() {
+	case "$1" in
+		gateway)
+			diag_gateway "$2"
+			;;
+		tracking)
+			diag_tracking "$2"
+			;;
+		rules)
+			diag_rules "$2"
+			;;
+		routes)
+			diag_routes "$2"
+			;;
+		*)
+			usage "1" "Command not supported"
+			;;
+	esac
+}
+
+set_dump() {
+	local nft
+
+	nft="$(command -v nft)" || return 0
+
+	# Only named address sets are usable as a destination match. Other set
+	# types (inet_service, concatenations) cannot be matched against an
+	# address, and a set only exists inside one family's table, so report the
+	# family together with the name.
+	"$nft" list sets 2>/dev/null | awk '
+		/^table (ip|ip6) mwan3 / {
+			in_mwan3 = 1
+			fam = ($2 == "ip") ? "ipv4" : "ipv6"
+			next
+		}
+		/^table / { in_mwan3 = 0; next }
+		!in_mwan3 { next }
+		/^[[:space:]]*set / {
+			name = $0
+			sub(/^[[:space:]]*set /, "", name)
+			sub(/[[:space:]]*\{.*$/, "", name)
+			next
+		}
+		/^[[:space:]]*type / {
+			if (NF == 2 && ($2 == "ipv4_addr" || $2 == "ipv6_addr"))
+				print fam "\t" name
+		}
+	' | awk -F '\t' '$2 != "" && $2 !~ /^mwan3_/ { print $1 "\t" $2 }' | sort -u
+}
+
+set_cmd() {
+	case "$1" in
+		dump)
+			set_dump
+			;;
+		*)
+			usage "1" "Command not supported"
+			;;
+	esac
+}
+
+main () {
+	case "$1" in
+		diag)
+			diag_cmd "$2" "$3"
+			;;
+		sets)
+			set_cmd "$2"
+			;;
+		*)
+			usage "1" "Command not supported"
+			;;
+	esac
+}
+
+main "$@"
