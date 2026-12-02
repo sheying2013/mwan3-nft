@@ -121,7 +121,7 @@ function nft_table_ready(version) {
 
 // 'elements = { a, b,\n\t c }' -> [ 'a', 'b', 'c' ] (nft wraps the list).
 function parse_set_elements(text) {
-	const m = match(text, /elements = \{([^}]*)\}/s);
+	const m = match(text, /elements = \{([^}]*)\}/);
 	const elements = [];
 	if (m == null) {
 		return elements;

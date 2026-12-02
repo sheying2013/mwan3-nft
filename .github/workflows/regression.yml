@@ -1,0 +1,19 @@
+name: Native backend regressions
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check shell syntax
+        run: |
+          sh -n pkg/files/lib/mwan3/nft-route.sh
+          sh -n pkg/files/lib/mwan3/nft-service.sh
+          sh -n pkg/files/etc/hotplug.d/iface/15-mwan3
+      - name: Run outage and capacity regressions
+        run: python3 -B -m unittest discover -s tests -p test_dec3_outage.py -v

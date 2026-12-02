@@ -19,7 +19,9 @@ MWAN3_HOTPLUG_FAILURES=/var/run/mwan3-hotplug.failed
 SCRIPTNAME="mwan3-hotplug"
 [ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifdown" ] || [ "$ACTION" = "connected" ] || [ "$ACTION" = "disconnected" ] || exit 1
 [ -n "$INTERFACE" ] || exit 2
-[ "$FIRSTCONNECT" = "1" ] || [ "$MWAN3_SHUTDOWN" = "1" ] && exit 0
+# Native generations may predate device readiness. The first successful probe
+# must publish connected state too, rather than leaving that snapshot offline.
+[ "$MWAN3_SHUTDOWN" = "1" ] && exit 0
 
 if { [ "$ACTION" = "ifup" ] || [ "$ACTION" = "connected" ] ; } && [ -z "$DEVICE" ]; then
 	LOG notice "$ACTION called on $INTERFACE with no device set"
@@ -66,7 +68,8 @@ esac
 
 [ $result -eq 0 ] || {
 	LOG err "failed to apply $ACTION event on interface $INTERFACE"
-	printf '%s %s %s\n' "$ACTION" "$INTERFACE" "${DEVICE:--}" >> "$MWAN3_HOTPLUG_FAILURES"
+	# The reload path only checks -s; details already go to bounded syslog.
+	printf '1\n' > "$MWAN3_HOTPLUG_FAILURES"
 	exit 4
 }
 

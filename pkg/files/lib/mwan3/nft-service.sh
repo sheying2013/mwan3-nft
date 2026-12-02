@@ -386,13 +386,32 @@ mwan3_nft_svc_marker_batch() {
 	done
 }
 
-# Retired state is archived through recycle/ with a unique name. Nothing is
-# deleted and an existing archive is never overwritten; tmpfs reclaims it on
-# reboot. This keeps old evidence available to the operator.
+# Retired state is bounded to 16 entries and 2048 KiB. Only recycle/ is pruned;
+# active current/previous generations and pending recovery are never touched.
+mwan3_nft_svc_recycle_prune() {
+	local dir="$MWAN3_NFT_DIR/recycle" name path size used=0 count=0
+	[ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+	for name in $(LC_ALL=C ls -1At "$dir"); do
+		case "$name" in candidate.*|generation.*|pending.*|.pending.*|.generation.*|.current.*|stop.*|current.*) ;; *) continue;; esac
+		path=$dir/$name
+		if [ -L "$path" ]; then size=0
+		else
+			size=$(du -sk "$path") || return 1
+			size=$(printf '%s\n' "$size" | awk '{print $1}')
+		fi
+		case "$size" in ""|*[!0-9]*) return 1;; esac
+		if [ "$count" -lt 16 ] && [ $((used+size)) -le 2048 ]; then
+			count=$((count+1)); used=$((used+size))
+		else
+			rm -rf -- "$path" || return 1
+		fi
+	done
+}
 mwan3_nft_svc_recycle() {
 	local path=$1 dir dest base n
 	[ -e "$path" ] || [ -L "$path" ] || return 0
 	dir=$MWAN3_NFT_DIR/recycle
+	[ ! -L "$dir" ] || return 1
 	mkdir -p "$dir" || return 1
 	base=$(basename "$path").$(date +%s).$$
 	dest=$dir/$base
@@ -403,6 +422,7 @@ mwan3_nft_svc_recycle() {
 	done
 	[ -L "$path" ] || chmod -R u+w "$path" 2>/dev/null
 	mv "$path" "$dest" || return 1
+	mwan3_nft_svc_recycle_prune
 }
 
 mwan3_nft_svc_cleanup() {

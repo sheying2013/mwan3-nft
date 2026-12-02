@@ -371,10 +371,10 @@ mwan3_nft_route_remaining()
 	printf "%s\n" "$((_rr_deadline-now))"
 }
 
-# Treat only the explicit iproute2 missing-FIB diagnostic as an empty table.
+# Accept missing FIBs; confirm ambiguous dumps against the complete numeric FIB.
 mwan3_nft_route_list_table()
 {
-	local output status
+	local output status all
 	output=$(LC_ALL=C $_rr_ip route list table "$_rr_key" 2>&1); status=$?
 	if [ "$status" = 0 ]; then
 		printf "%s\n" "$output"
@@ -382,6 +382,17 @@ mwan3_nft_route_list_table()
 	fi
 	case "$output" in
 		"Error: ipv4: FIB table does not exist."*|"Error: ipv6: FIB table does not exist."*) return 0;;
+		"Dump terminated")
+			[ "$status" = 2 ] || return 1
+			# Confirm with a complete numeric FIB dump; never assume this error means empty.
+			all=$(LC_ALL=C $_rr_ip -N route list table all) || return 1
+			printf "%s\n" "$all" | awk -v table="$_rr_key" '{
+			  for(i=1;i<NF;i++) if($i=="table" && $(i+1)==table) {
+			    out=""; for(j=1;j<=NF;j++) if(j!=i && j!=i+1) out=out (out?" ":"") $j
+			    print out; break
+			  }
+			}'
+			return $?;;
 	esac
 	return 1
 }

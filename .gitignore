@@ -20,6 +20,16 @@
 **/reports/
 **/ops/
 **/tests/
+
+# Only sanitized, portable regression tests and their CI entrypoint are public.
+!/tests/
+/tests/*
+!/tests/test_dec3_outage.py
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/regression.yml
 **/build-tools/
 **/.env*
 **/*secret*
