@@ -94,9 +94,27 @@ start_tracker() {
 	procd_close_instance
 }
 
+rtmon_code_hash() {
+	local sums
+
+	sums=$(sha256sum "${IPKG_INSTROOT}/usr/sbin/mwan3rtmon" "${IPKG_INSTROOT}"/lib/mwan3/*.sh) || return 1
+	printf '%s\n' "$sums" | sha256sum | cut -d' ' -f1
+}
+
 start_rtmon() {
+	local hash
+
+	hash=$(rtmon_code_hash) || {
+		LOG err "cannot fingerprint mwan3 code; rtmon not (re)started"
+		return 1
+	}
 	procd_open_instance "$1" || return 1
 	procd_set_param command /usr/sbin/mwan3rtmon "${1#rtmon_}" || return 1
+	# rtmon sources the rule generators once and keeps them for its lifetime,
+	# so a reload that only updates the files on disk leaves the running copy
+	# emitting the old ruleset on the next route event. procd restarts an
+	# instance only when its env changes: this token is the code generation.
+	procd_set_param env MWAN3_CODE_HASH="$hash" || return 1
 	procd_set_param respawn || return 1
 	procd_close_instance
 }

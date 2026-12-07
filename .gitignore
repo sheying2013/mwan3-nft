@@ -30,6 +30,9 @@
 !/.github/workflows/
 /.github/workflows/*
 !/.github/workflows/regression.yml
+!/tests/lifecycle-entry/
+/tests/lifecycle-entry/*
+!/tests/lifecycle-entry/reconcile-test.sh
 **/build-tools/
 **/.env*
 **/*secret*
