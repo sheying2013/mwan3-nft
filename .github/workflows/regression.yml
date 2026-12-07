@@ -15,5 +15,7 @@ jobs:
           sh -n pkg/files/lib/mwan3/nft-route.sh
           sh -n pkg/files/lib/mwan3/nft-service.sh
           sh -n pkg/files/etc/hotplug.d/iface/15-mwan3
+      - name: Test PPPoE policy table planning
+        run: python3 -B tests/test_nft_route_plan.py
       - name: Run outage and capacity regressions
         run: python3 -B -m unittest discover -s tests -p test_dec3_outage.py -v

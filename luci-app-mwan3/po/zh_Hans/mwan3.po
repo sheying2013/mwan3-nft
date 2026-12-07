@@ -876,3 +876,17 @@ msgstr "%s（IPv6）"
 
 #~ msgid "Grant UCI access for luci-app-mwan3"
 #~ msgstr "允许 luci-app-mwan3 访问相关资源"
+msgid "Policy route"
+msgstr "策略路由"
+
+msgid "Missing from the kernel policy table"
+msgstr "内核策略路由表中缺少该路由"
+
+msgid "Could not verify in the kernel policy table"
+msgstr "无法确认内核策略路由表中的路由状态"
+
+msgid "An online interface is missing its default policy route."
+msgstr "某个在线接口缺少默认策略路由。"
+
+msgid "The default policy route of an online interface could not be verified."
+msgstr "无法确认某个在线接口的默认策略路由。"

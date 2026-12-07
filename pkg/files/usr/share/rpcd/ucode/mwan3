@@ -441,20 +441,179 @@ function get_policies(version) {
 	return out == null ? {} : parse_policies(out);
 }
 
+// ------------------------------------------------- PPPoE route readiness ---
+//
+// A PPPoE interface that is an online member of a committed IPv4 policy has its
+// ingress sent to its own table by the iif rule. Upstream can be up and weighted
+// before that table holds a default, so the interface looks healthy while every
+// flow from it dies in the unreachable rule. This gate speaks about that gap
+// only: other interfaces, IPv6 and a stopped backend are not its business.
+
+// One read of the committed generation: the IPv4 policy members and the table
+// each member device was given, both from that same generation. Null means the
+// generation cannot be attributed to the live ruleset, which is a fault of its
+// own and never a healthy route.
+function route_members(dir) {
+	const policies = readfile(sprintf('%s/policies', dir));
+	const gen = policies == null ? null : parse_policy_snapshot_gen(policies);
+	const applied = current_state();
+	if (gen == null || applied.gen == null || gen != applied.gen) {
+		return null;
+	}
+
+	// 'rule|4|<pref>|iif|<dev>|lookup|<table>'. Tables 253-255 are the
+	// built-in ones: a default there says nothing about a single interface.
+	const devices = {};
+	for (let line in split(readfile(sprintf('%s/routes', dir)) ?? '', '\n')) {
+		const f = split(trim(line), '|');
+		if (length(f) != 7 || f[0] != 'rule' || f[1] != '4' || f[3] != 'iif' || f[5] != 'lookup') {
+			continue;
+		}
+		const table = int(f[6]);
+		if (table < 1 || table == 253 || table == 254 || table == 255 || exists(devices, f[4])) {
+			continue;
+		}
+		devices[f[4]] = table;
+	}
+
+	const members = [];
+	const seen = {};
+	for (let line in split(policies, '\n')) {
+		const f = split(trim(line), ' ');
+		if (length(f) != 6 || f[0] != 'policy' || f[1] != '4' || exists(seen, f[3])) {
+			continue;
+		}
+		seen[f[3]] = true;
+		push(members, f[3]);
+	}
+
+	return { 'members': members, 'devices': devices };
+}
+
+// Every whole-flow default of every table in one query, parsed as JSON: a
+// record without a table is a main-table route and never an interface table,
+// and a 'from' selector only carries one source, not the interface. Null means
+// the tables could not be read, which is unknown rather than missing.
+function route_defaults() {
+	const p = popen('ip -4 -j -N route show table all default 2>/dev/null', 'r');
+	const out = p.read('all');
+	if (p.close() != 0 || out == null) {
+		return null;
+	}
+	let rows = null;
+	try {
+		rows = json(out);
+	} catch (e) {
+		return null;
+	}
+	if (type(rows) != 'array') {
+		return null;
+	}
+	const found = {};
+	for (let rec in rows) {
+		if (rec.dst != 'default' || rec.dev == null || rec.table == null || exists(rec, 'from')) {
+			continue;
+		}
+		found[sprintf('%d|%s', int(rec.table), rec.dev)] = true;
+	}
+	return found;
+}
+
+// One verdict for the backend block and one per interface, from a single
+// reading of the committed generation and a single route query.
+function route_gate() {
+	const applied = current_state();
+	const dir = committed_dir();
+	// A stopped or half-started backend is the nft block's to report; the
+	// route gate must not overwrite that verdict.
+	if (dir == null || applied.status != 'ok') {
+		return { 'ready': true, 'status': 'not_applicable', 'iface': {} };
+	}
+
+	const state = route_members(dir);
+	if (state == null) {
+		// Committed, but the snapshot does not name the applied generation:
+		// the tables that would be gated are unknown.
+		return { 'ready': false, 'status': 'route_error', 'iface': {} };
+	}
+
+	const defaults = route_defaults();
+	const iface = {};
+	let missing = false;
+	let error = false;
+	for (let name in state.members) {
+		iface[name] = 'not_applicable';
+		if (cursor().get('mwan3', name, 'family') == 'ipv6' ||
+		    cursor().get('network', name, 'proto') != 'pppoe') {
+			continue;
+		}
+		const online = readfile(sprintf('%s/iface_state/%s', dir, name));
+		if (online == null) {
+			// A committed generation records every member's state: without it
+			// the interface cannot be judged, which is not the same as idle.
+			iface[name] = 'unknown';
+			error = true;
+			continue;
+		}
+		if (trim(online) != 'online') {
+			continue;
+		}
+		const device = trim(readfile(sprintf('%s/iface_device/%s', dir, name)) ?? '');
+		if (length(device) == 0 || !exists(state.devices, device) || defaults == null) {
+			iface[name] = 'unknown';
+			error = true;
+			continue;
+		}
+		if (!exists(defaults, sprintf('%d|%s', state.devices[device], device))) {
+			iface[name] = 'missing';
+			missing = true;
+			continue;
+		}
+		iface[name] = 'ok';
+	}
+
+	return {
+		'ready': !missing && !error,
+		'status': error ? 'route_error' : (missing ? 'route_missing' : 'ok'),
+		'iface': iface,
+	};
+}
+
+// One reading per request: the backend block and the interface block must not
+// query the kernel twice or describe two generations.
+let route_cache = null;
+
+function route_report() {
+	if (route_cache == null) {
+		route_cache = route_gate();
+	}
+	return route_cache;
+}
+
+function route_status(iface) {
+	return route_report().iface[iface] ?? 'not_applicable';
+}
 function get_backend() {
 	const ipv4 = marker_gen('4') != null;
 	const ipv6 = marker_gen('6') != null;
 	const applied = current_state();
+	const route = route_report();
+	const nft_ready = backend_ready();
 
 	return {
 		'type': 'nftables',
 		'version': get_package_version(),
-		'ready': backend_ready(),
+		'ready': nft_ready && route.ready,
+		// Only speaks about IPv4 PPPoE members whose own routing table has no
+		// usable default; it is not a statement about the other WANs or IPv6.
+		'route_ready': route.ready,
 		'ipv4': ipv4,
 		'ipv6': ipv6,
 		'mask': get_live_mask(),
 		'gen': applied.gen,
-		'status': applied.status,
+		// The nft verdict keeps priority: a route gap is only named while the
+		// ruleset itself is healthy.
+		'status': (nft_ready && !route.ready) ? route.status : applied.status,
 	};
 }
 
@@ -495,6 +654,7 @@ function interfaces_status(request) {
 			'running': track_status == 'active',
 			'tracking': track_status,
 			'up': netstatus?.up || false,
+			'route_status': route_status(ifname),
 			'track_ip': track_ips,
 		};
 	});
@@ -509,6 +669,7 @@ function build_status(request) {
 	committed_cache = null;
 	committed_cached = false;
 	committed_target = null;
+	route_cache = null;
 
 	const backend = get_backend();
 	switch (request.args.section) {

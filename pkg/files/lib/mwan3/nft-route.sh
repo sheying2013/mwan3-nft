@@ -53,6 +53,7 @@ mwan3_nft_route_snapshot_iface()
 		case "$entry" in "$af/$device/"*) _rp_error=1; return;; esac
 	done
 	_rp_ifaces="$_rp_ifaces $af/$device/$id"
+	[ "$state" != "online" ] || _rp_live="$_rp_live $af/$id/$iface"
 }
 
 mwan3_nft_route_source_table()
@@ -71,11 +72,71 @@ mwan3_nft_route_source_table()
 $result"
 }
 
+# A dialed PPPoE interface keeps its peer default out of the main table, so the
+# plan rebuilds it from that interface's own runtime. Scope is deliberately
+# narrow: a configured member, saved proto pppoe with defaultroute not turned
+# off, no custom rt_table, and exactly one unambiguous default. An in-scope
+# interface whose runtime cannot supply it fails instead of being left bare.
+mwan3_nft_route_member_iface()
+{
+	local iface
+	config_get iface "$1" interface
+	[ -n "$iface" ] || return 0
+	_rp_member="$_rp_member $iface"
+}
+
+mwan3_nft_route_pppoe_default()
+{
+	local id=$1 device=$2 iface=$3 status saved table proto up pending l3_device keys key
+	local target mask source nexthop rdev via count=0 found=
+	[ -n "$id" ] && [ -n "$device" ] && [ -n "$iface" ] || return 1
+	case " $_rp_member " in *" $iface "*) ;; *) return 0;; esac
+	config_get table "$iface" rt_table 0
+	case "$table" in ""|0) ;; *) return 0;; esac
+	saved=$(uci -q get "network.$iface.proto" 2>/dev/null) || saved=
+	[ "$saved" = pppoe ] || return 0
+	saved=$(uci -q get "network.$iface.defaultroute" 2>/dev/null) || saved=
+	[ "$saved" != 0 ] || return 0
+	status=$(ubus -S call "network.interface.$iface" status) || return 1
+	[ -n "$status" ] || return 1
+	json_load "$status" || return 1
+	json_get_vars proto up pending l3_device
+	[ "$proto" = pppoe ] && [ "$up" = 1 ] && [ "$pending" = 0 ] || return 1
+	[ "$l3_device" = "$device" ] || return 1
+	json_select route >/dev/null 2>&1 || return 1
+	json_get_keys keys || return 1
+	for key in $keys; do
+		json_select "$key" >/dev/null 2>&1 || return 1
+		json_get_vars target mask source nexthop
+		json_get_var rdev device
+		json_select .. || return 1
+		[ "$target" = 0.0.0.0 ] && [ "$mask" = 0 ] || continue
+		case "$source" in ""|0.0.0.0|0.0.0.0/0) ;; *) continue;; esac
+		[ -z "$rdev" ] || [ "$rdev" = "$device" ] || continue
+		via=$nexthop
+		case "$via" in
+			""|0.0.0.0) via=dev;;
+			*[!0-9.]*) continue;;
+			*) printf "%s\n" "$via" | awk -F. 'NF!=4 || /\.$/ || /^\./ {exit 1} {for (i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i+0 > 255) exit 1}' || continue;;
+		esac
+		# Two different defaults are ambiguity, never a first-match guess.
+		[ "$count" = 0 ] || [ "$via" = "$found" ] || return 1
+		count=1; found=$via
+	done
+	[ "$count" = 1 ] || return 1
+	case "$found" in
+		dev) printf "route|4|%s|default dev %s scope link\n" "$id" "$device";;
+		*) printf "route|4|%s|default via %s dev %s\n" "$id" "$found" "$device";;
+	esac
+}
+
 mwan3_nft_route_plan_build()
 {
-	local _rp_error=0 _rp_ifaces= _rp_sources= _rp_ip _rp_epoch af entry dev id mark line rdev target other lease now
+	local _rp_error=0 _rp_ifaces= _rp_sources= _rp_live= _rp_member= _rp_ip _rp_epoch af entry dev id mark line rdev target other lease now had_default iface
 	[ -n "$MWAN3_NFT_CANDIDATE_DIR" ] && [ -d "$MWAN3_NFT_CANDIDATE_DIR/iface_state" ] &&
 	[ -d "$MWAN3_NFT_CANDIDATE_DIR/iface_device" ] || return 1
+	_rp_member=
+	config_foreach mwan3_nft_route_member_iface member
 	config_foreach mwan3_nft_route_snapshot_iface interface
 	[ "$_rp_error" = 0 ] || return 1
 	for af in 4 6; do
@@ -93,6 +154,7 @@ mwan3_nft_route_plan_build()
 		for entry in $_rp_ifaces; do
 			[ "${entry%%/*}" = "$af" ] || continue
 			dev=${entry#*/}; id=${dev##*/}; dev=${dev%/*}
+			had_default=0
 			mark=$(mwan3_id2mask id MMX_MASK) || return 1
 			printf "rule|%s|%s|iif|%s|lookup|%s\n" "$af" "$((id+1000))" "$dev" "$id"
 			printf "rule|%s|%s|fwmark|%s|%s|lookup|%s\n" "$af" "$((id+2000))" "$mark" "$MMX_MASK" "$id"
@@ -106,6 +168,10 @@ mwan3_nft_route_plan_build()
 					case "$other" in "$af/$rdev/"*) target=${other##*/};; esac
 				done
 				case "$line" in default*|fe80:*) [ "$target" = "$id" ] || continue;; esac
+				# Only a wide, live default closes the gap for this interface.
+				case "$line" in
+					default*) case " $line " in *" from "*|*" tos "*|*" linkdown "*) ;; *) had_default=1;; esac;;
+				esac
 				[ -z "$target" ] || [ "$target" = "$id" ] || continue
 				case " $line " in
 					*" expires "*)
@@ -119,6 +185,15 @@ mwan3_nft_route_plan_build()
 			done <<EOF
 $_rp_sources
 EOF
+			case "$af:$had_default" in
+				4:0)
+					iface=
+					for other in $_rp_live; do
+						case "$other" in "$af/$id/"*) iface=${other#*/}; iface=${iface#*/};; esac
+					done
+					[ -z "$iface" ] || mwan3_nft_route_pppoe_default "$id" "$dev" "$iface" || return 1
+					;;
+			esac
 		done
 	done
 }

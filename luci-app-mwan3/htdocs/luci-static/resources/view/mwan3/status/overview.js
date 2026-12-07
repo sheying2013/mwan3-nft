@@ -64,6 +64,12 @@ function renderMwan3Status(status) {
 		statusview += '<div><strong>%h:&#160;</strong>%h</div>'.format(_('Interface'), iface);
 		statusview += '<div><strong>%h:&#160;</strong>%h</div>'.format(_('Status'), state);
 
+		var route = routeStatusOf(status.interfaces[iface]);
+		if (route == 'missing')
+			statusview += '<div><strong>%h:&#160;</strong>%h</div>'.format(_('Policy route'), _('Missing from the kernel policy table'));
+		else if (route == 'unknown')
+			statusview += '<div><strong>%h:&#160;</strong>%h</div>'.format(_('Policy route'), _('Could not verify in the kernel policy table'));
+
 		if (time)
 			statusview += '<div><strong>%h:&#160;</strong>%h</div>'.format(tname, time);
 
@@ -71,6 +77,12 @@ function renderMwan3Status(status) {
 	}
 
 	return statusview;
+}
+
+function routeStatusOf(iface) {
+	var route = iface ? iface.route_status : null;
+
+	return (route == 'missing') ? 'missing' : (route == 'unknown') ? 'unknown' : null;
 }
 
 function renderBackend(status) {
@@ -87,8 +99,18 @@ function renderBackend(status) {
 		children = [ _('Backend: %h').format(backend.type) ];
 	}
 
-	if (backend && backend.ready === false)
+	var route_state = backend ? backend.status : null;
+	var route_abnormal = (route_state == 'route_missing' || route_state == 'route_error');
+
+	if (route_abnormal && backend.route_ready === false) {
+		if (route_state == 'route_missing')
+			children.push(E('br'), E('em', [ _('An online interface is missing its default policy route.') ]));
+		else
+			children.push(E('br'), E('em', [ _('The default policy route of an online interface could not be verified.') ]));
+	}
+	else if (backend && backend.ready === false) {
 		children.push(E('br'), E('em', [ _('The nftables ruleset is not loaded, no interface is tracked by the firewall backend.') ]));
+	}
 
 	return E('div', { 'id': 'mwan3-backend', 'class': 'cbi-section-descr' }, children);
 }
