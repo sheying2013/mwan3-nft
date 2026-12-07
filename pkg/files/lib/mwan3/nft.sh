@@ -62,6 +62,38 @@ mwan3_nft_mask_canonical()
 	esac
 	printf "0x%08x" "$value"
 }
+# Accept a plain 32 bit number as 0xHEX (1-8 digits) or decimal, without the
+# routing mask floor that mwan3_nft_validate_mask enforces. Print the value as a
+# canonical decimal number: a later $(( )) never sees 0xHEX or a leading zero,
+# and 08/010 cannot be misread as octal.
+mwan3_nft_number_value()
+{
+	local input=$1 digits
+	case "$input" in
+		0[xX]*)
+			digits=${input#??}
+			case "$digits" in ""|*[!0-9a-fA-F]*) return 1;; esac
+			while [ "${digits#0}" != "$digits" ] && [ "${#digits}" -gt 1 ]; do digits=${digits#0}; done
+			[ "${#digits}" -le 8 ] || return 1
+			printf '%d' "$((0x$digits))"
+			;;
+		*)
+			case "$input" in ""|*[!0-9]*) return 1;; esac
+			# 08 and 010 are octal to $(( )) but decimal to a reader, so only the
+			# canonical spelling of a decimal number is accepted here.
+			case "$input" in 0?*) return 1;; esac
+			[ "${#input}" -le 10 ] || return 1
+			[ "$input" -le 4294967295 ] || return 1
+			printf '%d' "$input"
+			;;
+	esac
+}
+
+mwan3_nft_number_ok()
+{
+	mwan3_nft_number_value "$1" >/dev/null
+}
+
 mwan3_nft_notmask()
 {
 	printf '0x%08x' $(( (~$1) & 0xffffffff ))
@@ -70,7 +102,11 @@ mwan3_nft_notmask()
 # keep only the bits owned by mwan3
 mwan3_nft_maskval()
 {
-	printf '0x%08x' $(( $1 & MMX_MASK ))
+	local value
+	# canonicalise first: the raw UCI string may be 0xHEX or a zero padded
+	# decimal that $(( )) would read as octal
+	value=$(mwan3_nft_number_value "$1") || return 1
+	printf '0x%08x' $(( value & MMX_MASK ))
 }
 
 mwan3_nft_mark_expr()
@@ -334,6 +370,66 @@ mwan3_nft_emit_ifaces()
 	config_foreach mwan3_nft_emit_iface interface
 	[ "$nft_iface_error" -eq 0 ]
 }
+# Values the ct mark owner field may legitimately hold: zero, the three
+# reserved marks and every enabled interface of this family. An unknown value
+# is left untouched instead of being rebuilt bit by bit.
+mwan3_nft_ct_save_value_iface()
+{
+	local iface=$1 family=$2 enabled id mark value
+	config_get_bool enabled "$iface" enabled 0
+	[ "$enabled" = "1" ] || return
+	mwan3_nft_iface_family_ok "$iface" "$family" || return
+	mwan3_get_iface_id id "$iface" || { _mwan3_nft_save_err=1; return; }
+	case "$id" in
+		""|*[!0-9]*) _mwan3_nft_save_err=1; return;;
+	esac
+	[ "$id" -gt 0 ] && [ "$id" -le "$MWAN3_INTERFACE_MAX" ] || { _mwan3_nft_save_err=1; return; }
+	mark=$(mwan3_id2mask "$id" "$MMX_MASK") || { _mwan3_nft_save_err=1; return; }
+	# keep the maskval status visible: a bare $(...) inside an assignment would
+	# turn any failure into an empty string and emit a broken rule
+	value=$(mwan3_nft_maskval "$mark") || { _mwan3_nft_save_err=1; return; }
+	_mwan3_nft_save_values="$_mwan3_nft_save_values
+$value"
+}
+
+mwan3_nft_ct_save_values()
+{
+	local family=$1 _mwan3_nft_save_values= _mwan3_nft_save_err=0 value val
+	case "$family" in ip|ip6) ;; *) return 1;; esac
+	# MMX_DEFAULT carries every unmarked packet, so it is mandatory; the two
+	# reserved marks are optional and only skipped when not configured.
+	mwan3_nft_number_ok "$MMX_DEFAULT" || return 1
+	for value in "$MMX_DEFAULT" "$MMX_BLACKHOLE" "$MMX_UNREACHABLE"; do
+		[ -n "$value" ] || continue
+		mwan3_nft_number_ok "$value" || return 1
+		val=$(mwan3_nft_maskval "$value") || return 1
+		_mwan3_nft_save_values="$_mwan3_nft_save_values
+$val"
+	done
+	_mwan3_nft_save_values="$_mwan3_nft_save_values
+0x00000000"
+	config_foreach mwan3_nft_ct_save_value_iface interface "$family"
+	[ "$_mwan3_nft_save_err" -eq 0 ] || return 1
+	printf "%s\n" "$_mwan3_nft_save_values" | sort -u | grep .
+}
+
+# One constant store per legal value: only MMX_MASK bits change, in one write.
+# A concurrent packet of the same connection never observes a cleared or
+# half-rebuilt owner field, and the guard confines the write to the first
+# packet that actually changes the value.
+mwan3_nft_emit_ct_save_rules()
+{
+	local family=$1 inverse values value
+	case "$family" in ip|ip6) ;; *) return 1;; esac
+	inverse=$(mwan3_nft_notmask "$MMX_MASK") || return 1
+	values=$(mwan3_nft_ct_save_values "$family") || return 1
+	[ -n "$values" ] || return 1
+	for value in $values; do
+		printf "add rule %s mwan3 mwan3_ct_save meta mark & %s == %s ct mark & %s != %s ct mark set ct mark & %s | %s\n" \
+			"$family" "$MMX_MASK" "$value" "$MMX_MASK" "$value" "$inverse" "$value"
+	done
+}
+
 # Emit rules for an already-created, empty mwan3_hook chain.
 # The caller creates the chain, named sets and mwan3_rules in the same batch.
 mwan3_nft_emit_hook_rules()
@@ -346,20 +442,21 @@ mwan3_nft_emit_hook_rules()
 		# Use icmpv6 directly to avoid protocol-name resolution differences.
 		printf "add rule %s mwan3 mwan3_hook icmpv6 type { 133, 134, 135, 136, 137 } return\n" "$family"
 	fi
-	# nft bitwise supports one register source; use per-bit transfers.
+	# nft bitwise supports one register source: restore rebuilds the packet mark
+	# bit by bit (packet-local state) while save writes each legal value with a
+	# single constant store, so the shared ct mark is never left half rebuilt.
 	# A separate chain preserves the single entry condition during restoration.
 	printf "add rule %s mwan3 mwan3_hook meta mark & %s == 0 jump mwan3_ct_restore\n" "$family" "$MMX_MASK"
 	printf "add rule %s mwan3 mwan3_ct_restore meta mark set meta mark & %s\n" "$family" "$inverse"
-	printf "add rule %s mwan3 mwan3_ct_save ct mark set ct mark & %s\n" "$family" "$inverse"
 	bit=0
 	while [ "$bit" -lt 32 ]; do
 		bitmask=$((1 << bit))
 		if [ $((bitmask & MMX_MASK)) -ne 0 ]; then
 			printf "add rule %s mwan3 mwan3_ct_restore ct mark & 0x%x != 0 meta mark set meta mark | 0x%x\n" "$family" "$bitmask" "$bitmask"
-			printf "add rule %s mwan3 mwan3_ct_save meta mark & 0x%x != 0 ct mark set ct mark | 0x%x\n" "$family" "$bitmask" "$bitmask"
 		fi
 		bit=$((bit + 1))
 	done
+	mwan3_nft_emit_ct_save_rules "$family" || return 1
 	printf "add rule %s mwan3 mwan3_hook meta mark & %s == 0 jump mwan3_ifaces_in\n" "$family" "$MMX_MASK"
 	for set in custom connected dynamic; do
 		printf "add rule %s mwan3 mwan3_hook meta mark & %s == 0 %s daddr @mwan3_%s %s\n" "$family" "$MMX_MASK" "$family" "$set" "$(mwan3_nft_mark_expr "$MMX_DEFAULT")"
@@ -570,4 +667,3 @@ mwan3_nft_policy_members()
 		printf "%s %s\n" "$entry" "$nft_member_total"
 	done
 }
-
