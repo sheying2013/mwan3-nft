@@ -56,7 +56,9 @@ result=$?
 
 case "$ACTION" in
 	ifup)
-		[ $result -eq 0 ] && procd_running mwan3 "track_$INTERFACE" && procd_send_signal mwan3 "track_$INTERFACE" USR2
+		# Link readiness wakes the tracker independently of the nft transaction.
+		# Keep the event failure marker and nonzero exit below for service recovery.
+		procd_running mwan3 "track_$INTERFACE" && procd_send_signal mwan3 "track_$INTERFACE" USR2
 		;;
 	ifdown)
 		# Link truth comes first: a failed driver event must not keep the
